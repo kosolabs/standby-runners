@@ -9,6 +9,7 @@ Ctrl-C clears USE_MAC and lets running jobs finish. A second Ctrl-C stops them.
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import secrets
@@ -25,28 +26,35 @@ VM_PREFIX = "mac-runner-"
 VARIABLE = "USE_MAC"
 BOOT_TIMEOUT = 180
 RETRY_DELAY = 15
+CACHE = Path.home() / "Library/Caches/mac-runner"
 
 
 @dataclass(frozen=True)
 class Machine:
     label: str
     image: str
+    platform: str
     shell: str
     cpus: int
     memory_mb: int
-    prepare: str = "true"
+    prepare: str
 
 
 MACOS = Machine(
     label="shad-macos",
     image="ghcr.io/cirruslabs/macos-golden-gate-xcode:27.3",
+    platform="osx-arm64",
     shell="zsh",
     cpus=4,
     memory_mb=8192,
+    prepare="""
+        tar -xzf "/Volumes/My Shared Files/runner/"*-osx-arm64-*.tar.gz -C ~/actions-runner
+    """,
 )
 LINUX = Machine(
     label="shad-linux",
     image="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04",
+    platform="linux-arm64",
     shell="bash",
     cpus=2,
     memory_mb=2048,
@@ -57,6 +65,8 @@ LINUX = Machine(
         jq '.dns = ["1.1.1.1"]' $config | sudo tee $config.new >/dev/null
         sudo mv $config.new $config
         sudo systemctl restart docker
+        sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt
+        tar -xzf /mnt/runner/*-linux-arm64-*.tar.gz -C ~/actions-runner
     """,
 )
 
@@ -80,6 +90,7 @@ def main() -> None:
         sys.exit("mac-runner is already running")
 
     delete_leftover_vms()
+    download_runner({MACOS.platform, LINUX.platform})
     subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
     Pool(args.repo, [MACOS] * args.macos + [LINUX] * args.linux).run()
 
@@ -159,6 +170,7 @@ class Slot(threading.Thread):
                     "--no-graphics",
                     "--no-audio",
                     "--no-clipboard",
+                    f"--dir=runner:{CACHE}:ro",
                     self.vm,
                 ],
                 stdout=subprocess.DEVNULL,
@@ -251,6 +263,27 @@ def delete_leftover_vms() -> None:
             log("Deleting a VM left by an earlier run", vm["Name"])
             succeeds("tart", "stop", vm["Name"])
             run("tart", "delete", vm["Name"])
+
+
+def download_runner(platforms: set[str]) -> None:
+    """Caches GitHub's current runner. It refuses jobs to ones a few months old."""
+    release = json.loads(run("gh", "api", "repos/actions/runner/releases/latest"))
+    names = {f"actions-runner-{p}-{release['tag_name'][1:]}.tar.gz" for p in platforms}
+    CACHE.mkdir(parents=True, exist_ok=True)
+    for old in CACHE.iterdir():
+        if old.name not in names:
+            old.unlink()
+    for asset in release["assets"]:
+        path = CACHE / asset["name"]
+        if asset["name"] not in names or path.exists():
+            continue
+        log(f"Downloading {asset['name']}")
+        partial = path.with_suffix(".partial")
+        run("curl", "-fsSL", "-o", str(partial), asset["browser_download_url"])
+        digest = hashlib.sha256(partial.read_bytes()).hexdigest()
+        if asset["digest"] != f"sha256:{digest}":
+            sys.exit(f"{asset['name']} doesn't match its published checksum")
+        partial.rename(path)
 
 
 def run(*command: str) -> str:

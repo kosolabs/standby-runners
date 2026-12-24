@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Lends this Mac to a GitHub repository as temporary CI runners.
+
+While it runs, the repository's USE_MAC variable is set, which its workflows use
+to pick this Mac's runners. Each job gets a new VM, deleted once the job ends.
+
+Ctrl-C clears USE_MAC and lets running jobs finish. A second Ctrl-C stops them.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+VM_PREFIX = "mac-runner-"
+VARIABLE = "USE_MAC"
+BOOT_TIMEOUT = 180
+RETRY_DELAY = 15
+
+
+@dataclass(frozen=True)
+class Machine:
+    label: str
+    image: str
+    shell: str
+    cpus: int
+    memory_mb: int
+    prepare: str = "true"
+
+
+MACOS = Machine(
+    label="shad-macos",
+    image="ghcr.io/cirruslabs/macos-golden-gate-xcode:27.3",
+    shell="zsh",
+    cpus=4,
+    memory_mb=8192,
+)
+LINUX = Machine(
+    label="shad-linux",
+    image="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04",
+    shell="bash",
+    cpus=2,
+    memory_mb=2048,
+    # Docker containers have no IPv6, and macOS can leave a VM's IPv4 resolver
+    # unanswered.
+    prepare="""
+        config=/etc/docker/daemon.json
+        jq '.dns = ["1.1.1.1"]' $config | sudo tee $config.new >/dev/null
+        sudo mv $config.new $config
+        sudo systemctl restart docker
+    """,
+)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("repo", metavar="OWNER/REPO")
+    parser.add_argument(
+        "--macos", type=int, default=2, help="macOS VMs; Apple allows 2 (default: 2)"
+    )
+    parser.add_argument("--linux", type=int, default=8, help="Linux VMs (default: 8)")
+    args = parser.parse_args()
+
+    # Held until exit. Another copy would delete this one's VMs as leftovers.
+    lock = open(Path(tempfile.gettempdir()) / "mac-runner.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("mac-runner is already running")
+
+    delete_leftover_vms()
+    subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+    Pool(args.repo, [MACOS] * args.macos + [LINUX] * args.linux).run()
+
+
+class Pool:
+    def __init__(self, repo: str, machines: list[Machine]) -> None:
+        self.repo = repo
+        self.stopping = threading.Event()
+        self.interrupts = 0
+        self.slots = [Slot(self, machine) for machine in machines]
+
+    def run(self) -> None:
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, self.interrupt)
+
+        run("gh", "variable", "set", VARIABLE, "--body", "1", "--repo", self.repo)
+        log(f"{VARIABLE} is set: new {self.repo} runs use this Mac")
+        try:
+            for slot in self.slots:
+                slot.start()
+            while self.interrupts == 0:
+                time.sleep(0.5)
+        finally:
+            self.stopping.set()
+            run("gh", "variable", "delete", VARIABLE, "--repo", self.repo)
+            log(f"{VARIABLE} is cleared: new {self.repo} runs use GitHub's machines")
+        self.drain()
+
+    def interrupt(self, *_: object) -> None:
+        self.interrupts += 1
+
+    def drain(self) -> None:
+        log("Waiting for running jobs. Press Ctrl-C again to stop them.")
+        for slot in self.slots:
+            slot.stop_if_idle()
+        while any(slot.is_alive() for slot in self.slots):
+            if self.interrupts > 1:
+                for slot in self.slots:
+                    slot.stop_vm()
+            time.sleep(0.5)
+        log("Done. Jobs still queued for this Mac need cancelling and re-running.")
+
+
+class Slot(threading.Thread):
+    """Runs one job after another, each in its own VM."""
+
+    def __init__(self, pool: Pool, machine: Machine) -> None:
+        super().__init__()
+        self.pool = pool
+        self.machine = machine
+        self.vm = ""
+        self.runner_id: int | None = None
+
+    def run(self) -> None:
+        while not self.pool.stopping.is_set():
+            self.vm = f"{VM_PREFIX}{self.machine.label}-{secrets.token_hex(3)}"
+            try:
+                self.run_job()
+            except (subprocess.CalledProcessError, TimeoutError) as error:
+                if not self.pool.stopping.is_set():
+                    log(describe(error), self.vm)
+                    self.pool.stopping.wait(RETRY_DELAY)
+
+    def run_job(self) -> None:
+        machine = self.machine
+        run("tart", "clone", machine.image, self.vm)
+        process = None
+        try:
+            run(
+                *("tart", "set", self.vm),
+                *("--cpu", str(machine.cpus), "--memory", str(machine.memory_mb)),
+            )
+            process = subprocess.Popen(
+                [
+                    "tart",
+                    "run",
+                    "--no-graphics",
+                    "--no-audio",
+                    "--no-clipboard",
+                    self.vm,
+                ],
+                stdout=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.wait_for_boot(process)
+            run("tart", "exec", self.vm, machine.shell, "-lec", machine.prepare)
+            credential = self.register()
+            if self.pool.stopping.is_set() and self.unregister():
+                return
+            self.follow_runner(credential)
+        finally:
+            self.unregister()
+            self.stop_vm()
+            if process:
+                process.wait()
+            run("tart", "delete", self.vm)
+
+    def wait_for_boot(self, process: subprocess.Popen) -> None:
+        deadline = time.monotonic() + BOOT_TIMEOUT
+        while time.monotonic() < deadline and not self.pool.stopping.is_set():
+            if process.poll() is not None:
+                raise subprocess.CalledProcessError(process.returncode, process.args)
+            if succeeds("tart", "exec", self.vm, "true"):
+                return
+            time.sleep(1)
+        raise TimeoutError("The VM didn't boot in time")
+
+    def register(self) -> str:
+        """Registers a runner that takes one job, and returns its credential."""
+        response = json.loads(
+            run(
+                *("gh", "api", "--method", "POST"),
+                f"repos/{self.pool.repo}/actions/runners/generate-jitconfig",
+                *("-f", f"name={self.vm}", "-F", "runner_group_id=1"),
+                *("-f", f"labels[]={self.machine.label}"),
+            )
+        )
+        self.runner_id = response["runner"]["id"]
+        return response["encoded_jit_config"]
+
+    def unregister(self) -> bool:
+        """Returns false if GitHub refuses, because the runner has a job."""
+        if self.runner_id is None:
+            return True
+        result = subprocess.run(
+            ["gh", "api", "--method", "DELETE"]
+            + [f"repos/{self.pool.repo}/actions/runners/{self.runner_id}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            start_new_session=True,
+        )
+        if result.returncode != 0 and "HTTP 404" not in result.stderr:
+            log(f"Still registered: {result.stderr.strip()}", self.vm)
+            return False
+        self.runner_id = None
+        return True
+
+    def follow_runner(self, credential: str) -> None:
+        start = 'read -r jit; exec ~/actions-runner/run.sh --jitconfig "$jit"'
+        runner = subprocess.Popen(
+            ["tart", "exec", "-i", self.vm, self.machine.shell, "-lc", start],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        assert runner.stdin and runner.stdout
+        runner.stdin.write(credential + "\n")
+        runner.stdin.close()
+        for line in runner.stdout:
+            if line.strip() and self.runner_id is not None:
+                log(line.rstrip(), self.vm)
+        if runner.wait() != 0:
+            raise subprocess.CalledProcessError(runner.returncode, "run.sh")
+
+    def stop_if_idle(self) -> None:
+        if self.runner_id is not None and self.unregister():
+            self.stop_vm()
+
+    def stop_vm(self) -> None:
+        succeeds("tart", "stop", self.vm)
+
+
+def delete_leftover_vms() -> None:
+    for vm in json.loads(run("tart", "list", "--source", "local", "--format", "json")):
+        if vm["Name"].startswith(VM_PREFIX):
+            log("Deleting a VM left by an earlier run", vm["Name"])
+            succeeds("tart", "stop", vm["Name"])
+            run("tart", "delete", vm["Name"])
+
+
+def run(*command: str) -> str:
+    # A new session keeps the terminal's Ctrl-C from reaching the command.
+    return subprocess.run(
+        command, check=True, capture_output=True, text=True, start_new_session=True
+    ).stdout
+
+
+def succeeds(*command: str) -> bool:
+    return (
+        subprocess.run(
+            command, check=False, capture_output=True, start_new_session=True
+        ).returncode
+        == 0
+    )
+
+
+def describe(error: Exception) -> str:
+    if isinstance(error, subprocess.CalledProcessError):
+        return f"{error} {(error.stderr or '').strip()}"
+    return str(error)
+
+
+def log(message: str, vm: str = "") -> None:
+    source = vm.removeprefix(VM_PREFIX) or "mac-runner"
+    print(f"{time.strftime('%H:%M:%S')} {source:<18} {message}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

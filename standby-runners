@@ -22,11 +22,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-VM_PREFIX = "mac-runner-"
+VM_PREFIX = "standby-runners-"
 VARIABLE = "USE_MAC"
 BOOT_TIMEOUT = 180
 RETRY_DELAY = 15
-CACHE = Path.home() / "Library/Caches/mac-runner"
+CACHE = Path.home() / "Library/Caches/standby-runners"
 
 
 @dataclass(frozen=True)
@@ -83,11 +83,11 @@ def main() -> None:
     args = parser.parse_args()
 
     # Held until exit. Another copy would delete this one's VMs as leftovers.
-    lock = open(Path(tempfile.gettempdir()) / "mac-runner.lock", "w")
+    lock = open(Path(tempfile.gettempdir()) / "standby-runners.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        sys.exit("mac-runner is already running")
+        sys.exit("standby-runners is already running")
 
     delete_leftover_vms()
     download_runner({MACOS.platform, LINUX.platform})
@@ -309,7 +309,7 @@ def describe(error: Exception) -> str:
 
 
 def log(message: str, vm: str = "") -> None:
-    source = vm.removeprefix(VM_PREFIX) or "mac-runner"
+    source = vm.removeprefix(VM_PREFIX) or "standby-runners"
     print(f"{time.strftime('%H:%M:%S')} {source:<18} {message}", flush=True)
 
 

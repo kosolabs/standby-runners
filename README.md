@@ -1,17 +1,17 @@
-# mac-runner
+# standby-runners
 
 Lends this Mac to a GitHub repository as temporary CI runners, for when GitHub's
 are overloaded:
 
-    ./mac-runner kosolabs/sshadow
+    ./standby-runners kosolabs/sshadow
 
-Stop it with Ctrl-C. `./mac-runner --help` explains what it does.
+Stop it with Ctrl-C. `./standby-runners --help` explains what it does.
 
 ## Setup
 
 - `brew install openai/tools/tart`
 - `gh auth login`, as an admin of the repository
-- `tart pull` both images named in `mac-runner`
+- `tart pull` both images named in `standby-runners`
 
 ## Using it from a workflow
 
@@ -20,5 +20,5 @@ Stop it with Ctrl-C. `./mac-runner --help` explains what it does.
 
 The Linux VMs are arm64.
 
-If `mac-runner` is killed, `USE_MAC` stays set and new jobs wait for this Mac.
+If `standby-runners` is killed, `USE_MAC` stays set and new jobs wait for this Mac.
 Run it again, or clear it with `gh variable delete USE_MAC --repo OWNER/REPO`.

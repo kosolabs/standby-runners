@@ -15,10 +15,12 @@ Stop it with Ctrl-C. `./standby-runners --help` explains what it does.
 
 ## Using it from a workflow
 
-    runs-on: ${{ vars.USE_MAC && 'shad-macos' || 'macos-latest' }}
-    runs-on: ${{ vars.USE_MAC && 'shad-linux' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.USE_STANDBY_RUNNERS && 'standby-macos' || 'macos-latest' }}
+    runs-on: ${{ vars.USE_STANDBY_RUNNERS && 'standby-linux' || 'ubuntu-latest' }}
 
 The Linux VMs are arm64.
 
-If `standby-runners` is killed, `USE_MAC` stays set and new jobs wait for this Mac.
-Run it again, or clear it with `gh variable delete USE_MAC --repo OWNER/REPO`.
+If `standby-runners` is killed, `USE_STANDBY_RUNNERS` stays set and new jobs wait
+for this Mac. Run it again, or clear the variable:
+
+    gh variable delete USE_STANDBY_RUNNERS --repo OWNER/REPO

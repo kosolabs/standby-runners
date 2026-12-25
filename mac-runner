@@ -79,7 +79,7 @@ def main() -> None:
     parser.add_argument(
         "--macos", type=int, default=2, help="macOS VMs; Apple allows 2 (default: 2)"
     )
-    parser.add_argument("--linux", type=int, default=8, help="Linux VMs (default: 8)")
+    parser.add_argument("--linux", type=int, default=2, help="Linux VMs (default: 2)")
     args = parser.parse_args()
 
     # Held until exit. Another copy would delete this one's VMs as leftovers.

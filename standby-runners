@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Lends this Mac to a GitHub repository as temporary CI runners.
+"""Lends this Mac to a GitHub repository or organization as temporary CI runners.
 
-While it runs, the repository's USE_STANDBY_RUNNERS variable is set, which its
-workflows use to pick this Mac's runners. Each job gets a new VM, deleted once
-the job ends.
+While it runs, the USE_STANDBY_RUNNERS variable is set there, which workflows
+use to pick this Mac's runners. Each job gets a new VM, deleted once the
+job ends.
 
 Ctrl-C clears USE_STANDBY_RUNNERS and lets running jobs finish. A second Ctrl-C
 stops them.
@@ -77,7 +77,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("repo", metavar="OWNER/REPO")
+    parser.add_argument("target", metavar="OWNER/REPO|ORG")
     parser.add_argument(
         "--macos", type=int, default=2, help="macOS VMs; Apple allows 2 (default: 2)"
     )
@@ -94,12 +94,16 @@ def main() -> None:
     delete_leftover_vms()
     download_runner({MACOS.platform, LINUX.platform})
     subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
-    Pool(args.repo, [MACOS] * args.macos + [LINUX] * args.linux).run()
+    Pool(args.target, [MACOS] * args.macos + [LINUX] * args.linux).run()
 
 
 class Pool:
-    def __init__(self, repo: str, machines: list[Machine]) -> None:
-        self.repo = repo
+    def __init__(self, target: str, machines: list[Machine]) -> None:
+        self.target = target
+        is_repo = "/" in target
+        self.scope = ("--repo" if is_repo else "--org", target)
+        self.visibility = () if is_repo else ("--visibility", "all")
+        self.runners_api = f"{'repos' if is_repo else 'orgs'}/{target}/actions/runners"
         self.stopping = threading.Event()
         self.interrupts = 0
         self.slots = [Slot(self, machine) for machine in machines]
@@ -108,8 +112,12 @@ class Pool:
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, self.interrupt)
 
-        run("gh", "variable", "set", VARIABLE, "--body", "1", "--repo", self.repo)
-        log(f"{VARIABLE} is set: new {self.repo} runs use this Mac")
+        run(
+            *("gh", "variable", "set", VARIABLE, "--body", "1"),
+            *self.scope,
+            *self.visibility,
+        )
+        log(f"{VARIABLE} is set: new {self.target} runs use this Mac")
         try:
             for slot in self.slots:
                 slot.start()
@@ -118,8 +126,8 @@ class Pool:
         finally:
             self.stopping.set()
             try:
-                run("gh", "variable", "delete", VARIABLE, "--repo", self.repo)
-                log(f"{VARIABLE} is cleared: new {self.repo} runs use GitHub")
+                run("gh", "variable", "delete", VARIABLE, *self.scope)
+                log(f"{VARIABLE} is cleared: new {self.target} runs use GitHub")
             except subprocess.CalledProcessError as error:
                 log(f"{VARIABLE} wasn't cleared: {describe(error)}")
         self.drain()
@@ -209,7 +217,7 @@ class Slot(threading.Thread):
         response = json.loads(
             run(
                 *("gh", "api", "--method", "POST"),
-                f"repos/{self.pool.repo}/actions/runners/generate-jitconfig",
+                f"{self.pool.runners_api}/generate-jitconfig",
                 *("-f", f"name={self.vm}", "-F", "runner_group_id=1"),
                 *("-f", f"labels[]={self.machine.label}"),
             )
@@ -223,7 +231,7 @@ class Slot(threading.Thread):
             return True
         result = subprocess.run(
             ["gh", "api", "--method", "DELETE"]
-            + [f"repos/{self.pool.repo}/actions/runners/{self.runner_id}"],
+            + [f"{self.pool.runners_api}/{self.runner_id}"],
             check=False,
             capture_output=True,
             text=True,

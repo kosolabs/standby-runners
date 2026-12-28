@@ -21,6 +21,10 @@ covers what it does.
 repositories' workflows. Changing one means changing those workflows too. Find
 them with `gh search code --owner kosolabs USE_STANDBY_RUNNERS`.
 
+## Git
+
+Claude can commit directly to `main` here, without a branch or PR.
+
 ## Before running it
 
 Running it changes a live repository: it registers runners and redirects new CI

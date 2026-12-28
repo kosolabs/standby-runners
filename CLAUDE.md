@@ -27,13 +27,14 @@ Claude can commit directly to `main` here, without a branch or PR.
 
 ## Before running it
 
-Running it changes a live repository: it registers runners and redirects new CI
-runs to this Mac. Ask the owner first. `--help` is the only safe way to try it.
+Running it changes a live repository or organization: it registers runners and
+redirects new CI runs to this Mac. Ask the owner first. `--help` is the only safe
+way to try it.
 
-There are no tests. Check a change with a real run: start it for a repository,
-rerun a job, and stop it with one Ctrl-C. Afterwards `USE_STANDBY_RUNNERS` should
-be gone, no runners registered, and `tart list --source local` should show no VMs
-it created.
+There are no tests. Check a change with a real run: start it for a repository
+or organization, rerun a job, and stop it with one Ctrl-C. Afterwards
+`USE_STANDBY_RUNNERS` should be gone, no runners registered, and
+`tart list --source local` should show no VMs it created.
 
 ## Gotchas
 
@@ -43,8 +44,12 @@ it created.
   setup and `gh` login. GitHub gives a job to any idle runner with the label. The
   first Mac to stop clears the variable, so new runs go back to GitHub while the
   others still wait. Restarting any of them sets it again.
-- **One copy per Mac, serving one repository.** Apple allows two macOS VMs per
-  Mac, so a second copy would have no macOS capacity anyway.
+- **One copy per Mac, serving one repository or organization.** Apple allows
+  two macOS VMs per Mac, so a second copy would have no macOS capacity anyway.
+- **An organization's variable and runner group can disagree.** The variable reaches
+  every repository that can read it, so a job whose workflow checks it waits
+  forever if the Default runner group excludes its repository. On GitHub Free,
+  private repositories can't read it and stay on GitHub's runners.
 - **VMs can't reach each other** on Tart's default network, and softnet didn't
   help. A job and the server it tests against belong in the same VM.
 - **No nested virtualization in macOS VMs.** Apple offers it only to Linux guests,

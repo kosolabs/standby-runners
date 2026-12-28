@@ -29,6 +29,13 @@ VARIABLE = "USE_STANDBY_RUNNERS"
 BOOT_TIMEOUT = 180
 RETRY_DELAY = 15
 CACHE = Path.home() / "Library/Caches/standby-runners"
+# GitHub's own runners have rustup, and check out under ~/work.
+INSTALL_RUSTUP = """
+    set -o pipefail
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+        sh -s -- -y --profile minimal
+"""
+WORK_FOLDER = "../work"
 
 
 @dataclass(frozen=True)
@@ -191,6 +198,7 @@ class Slot(threading.Thread):
             )
             self.wait_for_boot(process)
             run("tart", "exec", self.vm, machine.shell, "-lec", machine.prepare)
+            run("tart", "exec", self.vm, machine.shell, "-lec", INSTALL_RUSTUP)
             credential = self.register()
             if self.pool.stopping.is_set() and self.unregister():
                 return
@@ -220,6 +228,7 @@ class Slot(threading.Thread):
                 f"{self.pool.runners_api}/generate-jitconfig",
                 *("-f", f"name={self.vm}", "-F", "runner_group_id=1"),
                 *("-f", f"labels[]={self.machine.label}"),
+                *("-f", f"work_folder={WORK_FOLDER}"),
             )
         )
         self.runner_id = response["runner"]["id"]

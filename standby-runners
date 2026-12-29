@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Lends this Mac to a GitHub repository or organization as temporary CI runners.
 
-While it runs, the USE_STANDBY_RUNNERS variable is set there, which workflows
-use to pick this Mac's runners. Each job gets a new VM, deleted once the
-job ends.
+While it runs, USE_MAC_STANDBY_RUNNERS and USE_LINUX_STANDBY_RUNNERS are set
+there, each only if this Mac runs VMs of that kind. Workflows use them to pick
+this Mac's runners. Each job gets a new VM, deleted once the job ends.
 
-Ctrl-C clears USE_STANDBY_RUNNERS and lets running jobs finish. A second Ctrl-C
-stops them.
+Ctrl-C clears the variables and lets running jobs finish. A second Ctrl-C stops
+them.
 """
 
 import argparse
@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 VM_PREFIX = "standby-runners-"
-VARIABLE = "USE_STANDBY_RUNNERS"
 BOOT_TIMEOUT = 180
 RETRY_DELAY = 15
 CACHE = Path.home() / "Library/Caches/standby-runners"
@@ -41,6 +40,7 @@ WORK_FOLDER = "../work"
 @dataclass(frozen=True)
 class Machine:
     label: str
+    variable: str
     image: str
     platform: str
     shell: str
@@ -51,6 +51,7 @@ class Machine:
 
 MACOS = Machine(
     label="standby-macos",
+    variable="USE_MAC_STANDBY_RUNNERS",
     image="ghcr.io/cirruslabs/macos-golden-gate-xcode:27.3",
     platform="osx-arm64",
     shell="zsh",
@@ -62,6 +63,7 @@ MACOS = Machine(
 )
 LINUX = Machine(
     label="standby-linux",
+    variable="USE_LINUX_STANDBY_RUNNERS",
     image="ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04",
     platform="linux-arm64",
     shell="bash",
@@ -88,7 +90,7 @@ def main() -> None:
     parser.add_argument(
         "--macos", type=int, default=2, help="macOS VMs; Apple allows 2 (default: 2)"
     )
-    parser.add_argument("--linux", type=int, default=2, help="Linux VMs (default: 2)")
+    parser.add_argument("--linux", type=int, default=0, help="Linux VMs (default: 0)")
     args = parser.parse_args()
 
     # Held until exit. Another copy would delete this one's VMs as leftovers.
@@ -111,6 +113,7 @@ class Pool:
         self.scope = ("--repo" if is_repo else "--org", target)
         self.visibility = () if is_repo else ("--visibility", "all")
         self.runners_api = f"{'repos' if is_repo else 'orgs'}/{target}/actions/runners"
+        self.variables = sorted({machine.variable for machine in machines})
         self.stopping = threading.Event()
         self.interrupts = 0
         self.slots = [Slot(self, machine) for machine in machines]
@@ -119,25 +122,33 @@ class Pool:
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, self.interrupt)
 
-        run(
-            *("gh", "variable", "set", VARIABLE, "--body", "1"),
-            *self.scope,
-            *self.visibility,
-        )
-        log(f"{VARIABLE} is set: new {self.target} runs use this Mac")
         try:
+            for variable in self.variables:
+                self.set_variable(variable)
             for slot in self.slots:
                 slot.start()
             while self.interrupts == 0:
                 time.sleep(0.5)
         finally:
             self.stopping.set()
-            try:
-                run("gh", "variable", "delete", VARIABLE, *self.scope)
-                log(f"{VARIABLE} is cleared: new {self.target} runs use GitHub")
-            except subprocess.CalledProcessError as error:
-                log(f"{VARIABLE} wasn't cleared: {describe(error)}")
+            for variable in self.variables:
+                self.clear_variable(variable)
         self.drain()
+
+    def set_variable(self, variable: str) -> None:
+        run(
+            *("gh", "variable", "set", variable, "--body", "1"),
+            *self.scope,
+            *self.visibility,
+        )
+        log(f"{variable} is set: new {self.target} runs use this Mac")
+
+    def clear_variable(self, variable: str) -> None:
+        try:
+            run("gh", "variable", "delete", variable, *self.scope)
+            log(f"{variable} is cleared: new {self.target} runs use GitHub")
+        except subprocess.CalledProcessError as error:
+            log(f"{variable} wasn't cleared: {describe(error)}")
 
     def interrupt(self, *_: object) -> None:
         self.interrupts += 1

@@ -17,9 +17,10 @@ covers what it does.
 
 ## Names other repositories depend on
 
-`USE_STANDBY_RUNNERS`, `standby-macos` and `standby-linux` are written into other
-repositories' workflows. Changing one means changing those workflows too. Find
-them with `gh search code --owner kosolabs USE_STANDBY_RUNNERS`.
+`USE_MAC_STANDBY_RUNNERS`, `USE_LINUX_STANDBY_RUNNERS`, `standby-macos` and
+`standby-linux` are written into other repositories' workflows. Changing one means
+changing those workflows too. Find them with
+`gh search code --owner kosolabs USE_MAC_STANDBY_RUNNERS`, and the same for Linux.
 
 ## Git
 
@@ -33,17 +34,19 @@ way to try it.
 
 There are no tests. Check a change with a real run: start it for a repository
 or organization, rerun a job, and stop it with one Ctrl-C. Afterwards
-`USE_STANDBY_RUNNERS` should be gone, no runners registered, and
+both variables should be gone, no runners registered, and
 `tart list --source local` should show no VMs it created.
 
 ## Gotchas
 
+- **Linux is off by default** because GitHub's Linux runners start quickly and run
+  the same jobs faster. macOS is where this Mac helps.
 - **Queued jobs don't move.** `runs-on` is settled when a job is queued, so a job
   waiting for one side has to be cancelled and rerun to reach the other.
-- **Several Macs add capacity, but share one variable.** Each needs its own clone,
+- **Several Macs add capacity, but share the variables.** Each needs its own clone,
   setup and `gh` login. GitHub gives a job to any idle runner with the label. The
-  first Mac to stop clears the variable, so new runs go back to GitHub while the
-  others still wait. Restarting any of them sets it again.
+  first Mac to stop clears those it set, so new runs go back to GitHub while the
+  others still wait. Restarting it sets them again.
 - **One copy per Mac, serving one repository or organization.** Apple allows
   two macOS VMs per Mac, so a second copy would have no macOS capacity anyway.
 - **An organization's variable and runner group can disagree.** The variable reaches

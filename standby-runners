@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["rich"]
+# ///
 """Lends this Mac to a GitHub repository or organization as temporary CI runners.
 
 While it runs, USE_MAC_STANDBY_RUNNERS and USE_LINUX_STANDBY_RUNNERS are set
@@ -14,6 +18,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -23,6 +28,11 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from rich.console import Console, Group
+from rich.live import Live
+from rich.table import Table
+from rich.text import Text
 
 VM_PREFIX = "standby-runners-"
 BOOT_TIMEOUT = 180
@@ -35,6 +45,29 @@ INSTALL_RUSTUP = """
         sh -s -- -y --profile minimal
 """
 WORK_FOLDER = "../work"
+JOB_STARTED = "Job started: "
+# The runner hides a hook's output in the job's log, so a pipe carries it here.
+START_RUNNER = f"""
+    read -r jit
+    mkfifo ~/job-started
+    echo 'echo "{JOB_STARTED}$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+        > ~/job-started' > ~/job-started.sh
+    export ACTIONS_RUNNER_HOOK_JOB_STARTED=~/job-started.sh
+    cat ~/job-started &
+    ~/actions-runner/run.sh --jitconfig "$jit"
+    code=$?
+    kill $! 2>/dev/null
+    exit $code
+"""
+JOB_RUNNING = re.compile(r"Running job: (.+)")
+JOB_COMPLETED = re.compile(r"Job .+ completed with result: (\w+)")
+ROUTINE_OUTPUT = re.compile(
+    r"^√ |Current runner version|Listening for Jobs|Runner listener exit with 0"
+    r"|^Exiting runner"
+)
+RESULT_STYLES = {"Succeeded": "green", "Failed": "red"}
+
+console = Console(highlight=False)
 
 
 @dataclass(frozen=True)
@@ -122,6 +155,11 @@ class Pool:
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, self.interrupt)
 
+        with Live(get_renderable=self.render, console=console, transient=True):
+            self.serve()
+        log("Done. Jobs still queued for this Mac need cancelling and re-running.")
+
+    def serve(self) -> None:
         try:
             for variable in self.variables:
                 self.set_variable(variable)
@@ -154,7 +192,6 @@ class Pool:
         self.interrupts += 1
 
     def drain(self) -> None:
-        log("Waiting for running jobs. Press Ctrl-C again to stop them.")
         for slot in self.slots:
             slot.stop_if_idle()
         while any(slot.is_alive() for slot in self.slots):
@@ -162,7 +199,22 @@ class Pool:
                 for slot in self.slots:
                     slot.stop_vm()
             time.sleep(0.5)
-        log("Done. Jobs still queued for this Mac need cancelling and re-running.")
+
+    def render(self) -> Group:
+        table = Table(box=None, padding=(0, 2, 0, 0), header_style="dim")
+        table.add_column("VM", no_wrap=True)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Time", no_wrap=True, justify="right")
+        table.add_column("Job", overflow="fold")
+        for slot in self.slots:
+            table.add_row(*slot.render())
+        if self.interrupts > 1:
+            hint = "Stopping running jobs."
+        elif self.stopping.is_set():
+            hint = "Waiting for running jobs. Press Ctrl-C again to stop them."
+        else:
+            hint = f"Serving {self.target}. Press Ctrl-C to stop once jobs finish."
+        return Group("", table, "", Text(hint, style="dim"))
 
 
 class Slot(threading.Thread):
@@ -174,6 +226,19 @@ class Slot(threading.Thread):
         self.machine = machine
         self.vm = ""
         self.runner_id: int | None = None
+        self.job = ""
+        self.link = ""
+        self.set_status("Starting")
+
+    def set_status(self, status: str, style: str = "yellow") -> None:
+        self.status = Text(status, style=style)
+        self.since = time.monotonic()
+
+    def render(self) -> tuple[str, Text, str, Text]:
+        job = Text(self.job)
+        if self.link:
+            job.append(f"\n{self.link}", style=f"dim link {self.link}")
+        return short_name(self.vm), self.status, elapsed(self.since), job
 
     def run(self) -> None:
         while not self.pool.stopping.is_set():
@@ -182,11 +247,14 @@ class Slot(threading.Thread):
                 self.run_job()
             except (subprocess.CalledProcessError, TimeoutError) as error:
                 if not self.pool.stopping.is_set():
-                    log(describe(error), self.vm)
+                    log(describe(error), self.vm, "red")
+                    self.set_status("Retrying soon", "red")
                     self.pool.stopping.wait(RETRY_DELAY)
+        self.set_status("Stopped", "dim")
 
     def run_job(self) -> None:
         machine = self.machine
+        self.set_status("Starting")
         run("tart", "clone", machine.image, self.vm)
         process = None
         try:
@@ -208,6 +276,7 @@ class Slot(threading.Thread):
                 start_new_session=True,
             )
             self.wait_for_boot(process)
+            self.set_status("Preparing")
             run("tart", "exec", self.vm, machine.shell, "-lec", machine.prepare)
             run("tart", "exec", self.vm, machine.shell, "-lec", INSTALL_RUSTUP)
             credential = self.register()
@@ -215,6 +284,8 @@ class Slot(threading.Thread):
                 return
             self.follow_runner(credential)
         finally:
+            self.set_status("Cleaning up")
+            self.job = self.link = ""
             self.unregister()
             self.stop_vm()
             if process:
@@ -264,9 +335,8 @@ class Slot(threading.Thread):
         return True
 
     def follow_runner(self, credential: str) -> None:
-        start = 'read -r jit; exec ~/actions-runner/run.sh --jitconfig "$jit"'
         runner = subprocess.Popen(
-            ["tart", "exec", "-i", self.vm, self.machine.shell, "-lc", start],
+            ["tart", "exec", "-i", self.vm, self.machine.shell, "-lc", START_RUNNER],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -276,11 +346,37 @@ class Slot(threading.Thread):
         assert runner.stdin and runner.stdout
         runner.stdin.write(credential + "\n")
         runner.stdin.close()
+        self.set_status("Waiting for a job", "cyan")
         for line in runner.stdout:
-            if line.strip() and self.runner_id is not None:
-                log(line.rstrip(), self.vm)
+            self.handle_output(line.strip())
         if runner.wait() != 0:
             raise subprocess.CalledProcessError(runner.returncode, "run.sh")
+
+    def handle_output(self, line: str) -> None:
+        if running := JOB_RUNNING.search(line):
+            self.job = running[1]
+            self.set_status("Running", "green")
+        elif line.startswith(JOB_STARTED):
+            self.link = self.find_job_link(line.removeprefix(JOB_STARTED))
+        elif completed := JOB_COMPLETED.search(line):
+            result = completed[1]
+            log(
+                f"{result} in {elapsed(self.since)}: {self.job} {self.link}",
+                self.vm,
+                RESULT_STYLES.get(result, "yellow"),
+            )
+        elif line and self.runner_id is not None and not ROUTINE_OUTPUT.search(line):
+            log(line, self.vm)
+
+    def find_job_link(self, run_path: str) -> str:
+        try:
+            return run(
+                *("gh", "api", f"repos/{run_path}/jobs?per_page=100", "--jq"),
+                f'.jobs[] | select(.runner_name == "{self.vm}").html_url',
+            ).strip()
+        except subprocess.CalledProcessError as error:
+            log(f"No link to the job: {describe(error)}", self.vm, "yellow")
+            return ""
 
     def stop_if_idle(self) -> None:
         if self.runner_id is not None and self.unregister():
@@ -341,9 +437,20 @@ def describe(error: Exception) -> str:
     return str(error)
 
 
-def log(message: str, vm: str = "") -> None:
-    source = vm.removeprefix(VM_PREFIX) or "standby-runners"
-    print(f"{time.strftime('%H:%M:%S')} {source:<18} {message}", flush=True)
+def short_name(vm: str) -> str:
+    return vm.removeprefix(VM_PREFIX)
+
+
+def elapsed(since: float) -> str:
+    minutes, seconds = divmod(int(time.monotonic() - since), 60)
+    return f"{minutes}:{seconds:02}"
+
+
+def log(message: str, vm: str = "", style: str = "") -> None:
+    line = Text(f"{time.strftime('%H:%M:%S')} ", style="dim")
+    line.append(f"{short_name(vm) or 'standby-runners':<20} ")
+    line.append(message, style=f"not dim {style}")
+    console.print(line, soft_wrap=True)
 
 
 if __name__ == "__main__":

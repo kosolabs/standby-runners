@@ -11,7 +11,7 @@ with Ctrl-C. `./standby-runners --help` explains what it does.
 
 ## Setup
 
-- `brew install openai/tools/tart`
+- `brew install openai/tools/tart uv`
 - `gh auth login`, as an admin of the repository
 - `tart pull` the macOS image named in `standby-runners`, and the Linux one if you
   use `--linux`

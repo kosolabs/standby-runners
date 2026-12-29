@@ -13,7 +13,8 @@ covers what it does.
   its jobs must also pass on GitHub's runners.
 - **Generic.** Nothing here knows about a particular repository. What a job needs,
   such as a test server, belongs in that repository's workflow.
-- **One script**, using only Python's standard library, `tart` and `gh`.
+- **One script**, using only `tart`, `gh` and `rich`. `uv` runs it and fetches
+  `rich`, so there's nothing else to install.
 
 ## Names other repositories depend on
 
